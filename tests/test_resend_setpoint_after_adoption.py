@@ -1,5 +1,6 @@
 # pylint: disable=protected-access, missing-function-docstring, missing-module-docstring
 
+from datetime import datetime
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -56,9 +57,12 @@ async def test_valve_sends_the_previous_setpoint_after_adoption():
     under = SimpleNamespace(
         entity_id="climate.trv",
         _last_sent_temperature=ECO_TEMP,
+        _recent_sent_temperatures=[],
+        _thermostat=SimpleNamespace(now=datetime.now()),
         underlying_target_temperature=DIAL_TEMP,
         set_temperature=AsyncMock(),
     )
+    under._remember_sent_temperature = MethodType(UnderlyingClimate._remember_sent_temperature, under)
     under.mark_temperature_as_sent = MethodType(UnderlyingClimate.mark_temperature_as_sent, under)
     under.mark_temperature_as_sent(DIAL_TEMP)
     under.last_sent_temperature = under._last_sent_temperature

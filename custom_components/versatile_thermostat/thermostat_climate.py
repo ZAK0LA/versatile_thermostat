@@ -713,6 +713,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                         "requested_temperature": self.requested_state.target_temperature,
                         "last_sent_temperature": under.last_sent_temperature,
                         "underlying_step": under.target_temperature_step,
+                        "recent_sent_temperatures": under.recent_sent_temperatures,
                         "observed_temperature": self._underlying_temperature_observed.get(under.entity_id),
                         "status": self._underlying_temperature_status.get(under.entity_id),
                         "candidate_temperature": (
@@ -934,12 +935,35 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         else:
             await end_climate_changed(changes, preserve_temperature_candidates=True)
         if candidate_temperature is not None:
-            if under.sent_off_recently():
+            if old_state is not None and old_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+                # Issue #2141 - the underlying comes back (Zigbee drop, Z2M restart): it reports the setpoint it holds,
+                # which can be an old one. This is not a user gesture: send the VTherm setpoint again.
+                await self._resync_underlying_temperature(under, candidate_temperature)
+            elif under.sent_off_recently():
                 # Issue #2185 - the device moved its own setpoint after VTherm turned it OFF: not a user gesture
                 self._cancel_underlying_temperature_candidate(under.entity_id)
                 self._underlying_temperature_status[under.entity_id] = "device_settling"
             else:
                 self._consider_underlying_temperature_candidate(under, candidate_temperature)
+
+    async def _resync_underlying_temperature(self, under, reported_temperature: float):
+        """Issue #2141 - an underlying back from unavailable reports the setpoint it holds.
+
+        It is never adopted as a manual change: VTherm sends its own setpoint again if they differ.
+        """
+        self._cancel_underlying_temperature_candidate(under.entity_id)
+        self._underlying_temperature_status[under.entity_id] = "resync"
+        sent = under.last_sent_temperature
+        if sent is None or under.is_same_setpoint(reported_temperature, sent) or self.vtherm_hvac_mode == VThermHvacMode_OFF:
+            return
+        _LOGGER.info(
+            "%s - %s is back from unavailable with setpoint %s: not a manual change, send %s again",
+            self,
+            under.entity_id,
+            reported_temperature,
+            sent,
+        )
+        await under.set_temperature(sent, self._attr_max_temp, self._attr_min_temp)
 
     def _snap_underlying_temperature(self, value):
         """Issue #2141 - a TRV may report a setpoint slightly off its own grid (e.g. 23.1 for a
@@ -1021,6 +1045,15 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         self._cancel_all_underlying_temperature_candidates(resume_timed_preset=False)
         self._underlying_temperature_candidate_version += 1
         version = self._underlying_temperature_candidate_version
+        _LOGGER.debug(
+            "%s - setpoint candidate from %s: reported=%s last_sent=%s recent_sent=%s step=%s",
+            self,
+            under.entity_id,
+            temperature,
+            under.last_sent_temperature,
+            under.recent_sent_temperatures,
+            under.setpoint_step(),
+        )
 
         async def apply_candidate(_):
             candidate = self._underlying_temperature_candidates.get(under.entity_id)
@@ -1091,6 +1124,17 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                     self._timed_preset_manager.resume_expiration()
                 return
 
+            # Issue #2141 - tell why the report is taken as a manual change, before last_sent is overwritten
+            _LOGGER.info(
+                "%s - manual setpoint change adopted from %s: reported=%s last_sent=%s recent_sent=%s step=%s preset=%s",
+                self,
+                under.entity_id,
+                temperature,
+                under.last_sent_temperature,
+                under.recent_sent_temperatures,
+                under.setpoint_step(),
+                previous_preset,
+            )
             self._adopt_underlying_value(under.entity_id, "temperature", temperature)
             # A saturating debit may resume a preset eagerly; never overwrite a newer intention.
             snapshot = candidate["state_snapshot"]
