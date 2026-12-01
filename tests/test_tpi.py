@@ -1,6 +1,7 @@
 """ Test the TPI algorithm """
 
 import pytest
+from unittest.mock import AsyncMock
 
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.components.climate import ClimateEntityFeature
@@ -297,30 +298,30 @@ async def test_wrong_tpi_parameters(
         (0.0,               0.0,                15,          14,           0,                0,     VThermHvacMode_HEAT, 0.25), #  0.1 + 0,15
         # temp > target, no thresholds, no slope
         (0.0,               0.0,                14,          15,           0,                0,     VThermHvacMode_HEAT, 0.04), # -0.1 + 0,14
-        # Slope > 0 and below high threshold (no effect)
+        # Below high threshold (no effect)
         (0.5,               1.1,                14,          15,           0,                1,     VThermHvacMode_HEAT, 0.04),
-        # Slope > 0 and above high threshold (clamp to 0)
+        # Above high threshold (clamp to 0)
         (0.5,               0.9,                14,          15,           0,                1,     VThermHvacMode_HEAT, 0.0),
-        # Slope < 0 and above low threshold (clamp to 0)
-        (0.5,               1.1,                14,          15,           0,               -1,     VThermHvacMode_HEAT, 0.0),
-        # Slope < 0 and below low threshold (no effect)
+        # Between low and high thresholds without having been above high (no effect, the slope is not used)
+        (0.5,               1.1,                14,          15,           0,               -1,     VThermHvacMode_HEAT, 0.04),
+        # Below low threshold (no effect)
         (1.1,               2.0,                14,          15,           0,               -1,     VThermHvacMode_HEAT, 0.04),
-        # Slope < 0 and above low negative threshold (clamp to 0)
-        (-1,                2.0,                15,          14.1,         0,               -1,     VThermHvacMode_HEAT, 0.0),
+        # Above low negative threshold but below high threshold (no effect)
+        (-1,                2.0,                15,          14.1,         0,               -1,     VThermHvacMode_HEAT, 0.24),
         ## COOL mode
         # temp > target, No thresholds
         (0.0,               0.0,                14,          15,          29,                0,     VThermHvacMode_COOL, 0.25), #  0.1 + 0,15
         # temp < target, no thresholds, no slope
         (0.0,               0.0,                15,          14,          29,                0,     VThermHvacMode_COOL, 0.04), # -0.1 + 0,14
-        # Slope < 0, below high threshold (no effect)
+        # Below high threshold (no effect)
         (0.5,               1.1,                15,          14,          29,               -1,     VThermHvacMode_COOL, 0.04),
-        # Slope < 0, above high threshold (clamp to 0)
+        # Above high threshold (clamp to 0)
         (0.5,               0.9,                15,          14,          29,               -1,     VThermHvacMode_COOL, 0.0),
-        # Slope > 0, above low threshold (clamp to 0)
-        (0.5,               1.1,                15,          14,          29,                1,     VThermHvacMode_COOL, 0.0),
-        # Slope > 0, below low threshold (no effect)
+        # Between low and high thresholds without having been above high (no effect, the slope is not used)
+        (0.5,               1.1,                15,          14,          29,                1,     VThermHvacMode_COOL, 0.04),
+        # Below low threshold (no effect)
         (1.1,               2,                  15,          14,          29,                1,     VThermHvacMode_COOL, 0.04),
-        # Slope > 0 and above high negative threshold (clamp to 0)
+        # Above high threshold with a negative low threshold (clamp to 0)
         (-1,                2.0,                14,          16.1,        29,               1,      VThermHvacMode_HEAT, 0.0),
 
     ],
@@ -351,6 +352,49 @@ async def test_prop_algorithm_thresholds(
     tpi_algo.calculate(target_temp, current_temp, ext_current_temp, slope, hvac_mode)
 
     assert tpi_algo.on_percent == expected_on_percent
+
+
+async def test_prop_algorithm_thresholds_hysteresis(hass):
+    """Test that the threshold cut is kept between the thresholds whatever the slope,
+    released below the low threshold and reset on hvac mode change."""
+    tpi_algo: TpiAlgorithm = TpiAlgorithm(
+        0.1,
+        0.01,
+        "test_entity_id",
+        max_on_percent=None,
+        tpi_threshold_low=0.2,
+        tpi_threshold_high=0.5,
+    )
+    target, ext = 19.5, 9.5
+
+    # Above the high threshold: cut
+    tpi_algo.calculate(target, 20.1, ext, 0.1, VThermHvacMode_HEAT)
+    assert tpi_algo.on_percent == 0.0
+
+    # Still above the high threshold, slope is 0 (no new measurement): cut kept
+    tpi_algo.calculate(target, 20.1, ext, 0.0, VThermHvacMode_HEAT)
+    assert tpi_algo.on_percent == 0.0
+
+    # Between the thresholds with any slope: cut kept
+    for slope in (-0.1, 0.0, -0.0, 0.1, None):
+        tpi_algo.calculate(target, 19.8, ext, slope, VThermHvacMode_HEAT)
+        assert tpi_algo.on_percent == 0.0
+
+    # Below the low threshold: released (0.1 * 0 + 0.01 * 10)
+    tpi_algo.calculate(target, 19.5, ext, -0.1, VThermHvacMode_HEAT)
+    assert tpi_algo.on_percent == 0.1
+
+    # Back between the thresholds without going above high: not cut (0.1 * -0.4 + 0.01 * 10)
+    tpi_algo.calculate(target, 19.9, ext, 0.1, VThermHvacMode_HEAT)
+    assert tpi_algo.on_percent == 0.06
+
+    # Cut again above high, then a hvac mode change resets the state
+    tpi_algo.calculate(target, 20.1, ext, 0.1, VThermHvacMode_HEAT)
+    assert tpi_algo.on_percent == 0.0
+    tpi_algo.calculate(target, 19.9, ext, 0.0, VThermHvacMode_OFF)
+    assert tpi_algo.on_percent == 0.0
+    tpi_algo.calculate(target, 19.9, ext, 0.0, VThermHvacMode_HEAT)
+    assert tpi_algo.on_percent == 0.06
 
 
 @pytest.mark.parametrize("expected_lingering_tasks", [True])
@@ -449,13 +493,9 @@ async def test_service_set_tpi_parameters(hass: HomeAssistant, skip_hass_states_
     )
     await hass.async_block_till_done()
 
-    # The service update triggers a reload of the integration, so the entity object is replaced.
-    # We need to fetch the new entity instance.
-    entity = search_entity(hass, "climate.theoverswitchmockname", CLIMATE_DOMAIN)
-    assert entity
+    # The service does not reload the thermostat: the same entity keeps running
+    assert search_entity(hass, "climate.theoverswitchmockname", CLIMATE_DOMAIN) is entity
 
-    # The new entity doesn't know the current temperature because the previous events were sent to the old instance
-    # and not persisted in the HA state machine in a way that allows auto-recovery without event in this test setup.
     await send_temperature_change_event(entity, 17, now)
     await send_ext_temperature_change_event(entity, 17, now)
     await hass.async_block_till_done()
@@ -486,13 +526,9 @@ async def test_service_set_tpi_parameters(hass: HomeAssistant, skip_hass_states_
     )
     await hass.async_block_till_done()
 
-    # The service update triggers a reload of the integration, so the entity object is replaced.
-    # We need to fetch the new entity instance.
-    entity = search_entity(hass, "climate.theoverswitchmockname", CLIMATE_DOMAIN)
-    assert entity
+    # The service does not reload the thermostat: the same entity keeps running
+    assert search_entity(hass, "climate.theoverswitchmockname", CLIMATE_DOMAIN) is entity
 
-    # The new entity doesn't know the current temperature because the previous events were sent to the old instance
-    # and not persisted in the HA state machine in a way that allows auto-recovery without event in this test setup.
     await send_temperature_change_event(entity, 17, now)
     await send_ext_temperature_change_event(entity, 17, now)
     await hass.async_block_till_done()
@@ -505,6 +541,62 @@ async def test_service_set_tpi_parameters(hass: HomeAssistant, skip_hass_states_
     assert new_on_percent is not None
 
     assert new_on_percent != initial_on_percent, f"on_percent should have changed after TPI parameter update. " f"Initial: {initial_on_percent}, New: {new_on_percent}"
+
+    entity.remove_thermostat()
+
+
+async def test_service_set_tpi_parameters_keeps_the_running_thermostat(
+    hass: HomeAssistant, skip_hass_states_is_state, skip_turn_on_off_heater, fake_underlying_switch: MockSwitch
+):
+    """The service saves the TPI parameters without reloading the thermostat; the new values apply from the next cycle."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="TpiNoReload",
+        unique_id="tpiNoReload",
+        data={
+            CONF_NAME: "TpiNoReload",
+            CONF_THERMOSTAT_TYPE: CONF_THERMOSTAT_SWITCH,
+            CONF_TEMP_SENSOR: "sensor.mock_temp_sensor",
+            CONF_EXTERNAL_TEMP_SENSOR: "sensor.mock_ext_temp_sensor",
+            CONF_CYCLE_MIN: 5,
+            CONF_TEMP_MIN: 15,
+            CONF_TEMP_MAX: 30,
+            "comfort_temp": 18,
+            CONF_USE_WINDOW_FEATURE: False,
+            CONF_USE_MOTION_FEATURE: False,
+            CONF_USE_POWER_FEATURE: False,
+            CONF_USE_PRESENCE_FEATURE: False,
+            CONF_UNDERLYING_LIST: ["switch.mock_switch"],
+            CONF_PROP_FUNCTION: PROPORTIONAL_FUNCTION_TPI,
+            CONF_TPI_COEF_INT: 0.3,
+            CONF_TPI_COEF_EXT: 0.01,
+            CONF_MINIMAL_ACTIVATION_DELAY: 30,
+            CONF_MINIMAL_DEACTIVATION_DELAY: 30,
+        },
+    )
+    entity: BaseThermostat = await create_thermostat(hass, entry, "climate.tpinoreload")
+    now: datetime = datetime.now(tz=get_tz(hass))
+    await send_temperature_change_event(entity, 17, now)
+    await send_ext_temperature_change_event(entity, 5, now)
+    await entity.async_set_hvac_mode(HVACMode.HEAT)
+    await entity.async_set_preset_mode(VThermPreset.COMFORT)
+    await hass.async_block_till_done()
+    initial_on_percent = entity.proportional_algorithm.on_percent
+
+    with patch.object(entity.cycle_scheduler, "start_cycle", new_callable=AsyncMock) as start_cycle:
+        await entity.service_set_tpi_parameters(tpi_coef_int=0.6, tpi_coef_ext=0.02)
+        await hass.async_block_till_done()
+
+    # The same thermostat keeps running: it was not reloaded
+    assert search_entity(hass, "climate.tpinoreload", CLIMATE_DOMAIN) is entity
+    assert not entity.is_removed
+    # The parameters are saved and used by the regulation
+    assert entry.data[CONF_TPI_COEF_INT] == 0.6
+    assert entry.data[CONF_TPI_COEF_EXT] == 0.02
+    assert entity.proportional_algorithm.tpi_coef_int == 0.6
+    assert entity.proportional_algorithm.on_percent > initial_on_percent
+    # The running cycle is not restarted: the new power applies from the next cycle
+    assert not any(call.args[2:3] == (True,) or call.kwargs.get("force") for call in start_cycle.await_args_list)
 
     entity.remove_thermostat()
 
@@ -565,8 +657,6 @@ async def test_tpi_services_not_allowed_on_over_climate(hass: HomeAssistant, ski
         await entity.service_set_auto_tpi_mode(
             auto_tpi_mode=True,
             reinitialise=True,
-            allow_kint_boost_on_stagnation=False,
-            allow_kext_compensation_on_overshoot=False,
         )
 
     # Try to call the service - it should raise an error or do nothing
