@@ -209,3 +209,41 @@ async def test_diagnostics_expose_recent_sent_temperatures(hass, knob_thermostat
     entity.update_custom_attributes()
     tracking = entity.extra_state_attributes["vtherm_over_climate"]["underlying_temperature_tracking"]
     assert tracking["underlyings"][under.entity_id]["recent_sent_temperatures"] == [19.0, 19.5]
+
+
+async def test_knob_back_to_a_recent_setpoint_once_the_trv_applied_the_last_one(hass, knob_thermostat):
+    """VTherm sends 22.0 (eco) then 23.0; the TRV reports 23.0: the last command is applied.
+    Turning the knob back to 22.0 within 2 minutes is a knob change, not a late answer."""
+    entity = knob_thermostat
+    under = entity.underlying_entity(0)
+    entity.requested_state.set_preset(VThermPreset.ECO)
+    now = datetime.now(tz=get_tz(hass))
+    send(entity, under, 22.0, at=now)
+    send(entity, under, 23.0, at=now + timedelta(seconds=20))
+    assert await play(hass, entity, under, 23.0) == VThermPreset.ECO
+    assert under.recent_sent_temperatures == [23.0]
+
+    entity._set_now(now + timedelta(seconds=40))
+    assert await play(hass, entity, under, 22.0) == VThermPreset.NONE
+    assert entity._underlying_temperature_status[under.entity_id] == "accepted"
+    assert entity.requested_state.target_temperature == 22.0
+
+
+async def test_same_knob_change_twice_within_two_minutes(hass, knob_thermostat):
+    """Knob 23.0 -> 22.0 adopted, VTherm set back to 23.0, the TRV applies it, knob 23.0 -> 22.0 again"""
+    entity = knob_thermostat
+    under = entity.underlying_entity(0)
+    now = datetime.now(tz=get_tz(hass))
+    send(entity, under, 23.0, at=now)
+    assert await play(hass, entity, under, 22.0) == VThermPreset.NONE
+    assert under.recent_sent_temperatures == [22.0]
+
+    send(entity, under, 23.0, at=now + timedelta(seconds=20))
+    entity.requested_state.set_target_temperature(23.0)
+    assert await play(hass, entity, under, 23.0) == VThermPreset.NONE
+    assert entity._underlying_temperature_status[under.entity_id] == "echo_possible"
+
+    entity._set_now(now + timedelta(seconds=40))
+    assert await play(hass, entity, under, 22.0) == VThermPreset.NONE
+    assert entity._underlying_temperature_status[under.entity_id] == "accepted"
+    assert entity.requested_state.target_temperature == 22.0
