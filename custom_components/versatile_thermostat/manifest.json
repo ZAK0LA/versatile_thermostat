@@ -6,7 +6,7 @@
     "http"
   ],
   "codeowners": [
-    "@jmcollin78"
+    "@ZAK0LA"
   ],
   "config_flow": true,
   "dependencies": [],
