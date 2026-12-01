@@ -1095,7 +1095,9 @@ class UnderlyingClimate(UnderlyingEntity):
         return self._last_sent_temperature
 
     def mark_temperature_as_sent(self, temperature: float):
+        """The underlying holds `temperature` (a knob change adopted): an older setpoint is no longer a pending answer"""
         self._remember_sent_temperature(temperature)
+        self._forget_older_sent_temperatures()
 
     @property
     def hvac_action(self) -> HVACAction | None:
@@ -1262,6 +1264,17 @@ class UnderlyingClimate(UnderlyingEntity):
             (sent_at, value) for sent_at, value in self._recent_sent_temperatures if now - sent_at <= RECENT_SENT_TEMPERATURES_WINDOW
         ][-(RECENT_SENT_TEMPERATURES_MAX - 1) :] + [(now, temperature)]
 
+    def acknowledge_reported_setpoint(self, value: float | None):
+        """Issue #2141 - the underlying reports `value`. If it is the last sent setpoint, the last
+        command is applied: an older setpoint can no longer come as a late answer, and a report
+        of it from now on is a knob change."""
+        if self.is_same_setpoint(value, self.last_sent_temperature):
+            self._forget_older_sent_temperatures()
+
+    def _forget_older_sent_temperatures(self):
+        """Keep only the last sent setpoint in the recent setpoints history"""
+        self._recent_sent_temperatures = self._recent_sent_temperatures[-1:]
+
     @property
     def recent_sent_temperatures(self) -> list[float]:
         """Issue #2141 - the setpoints sent to this underlying recently, oldest first"""
@@ -1273,7 +1286,8 @@ class UnderlyingClimate(UnderlyingEntity):
 
         This is what tells the report of a VTherm command from a manual change. The last sent
         setpoint is always considered. A TRV may answer late, or miss a command and keep the
-        previous one: the setpoints sent recently are considered too.
+        previous one: the setpoints sent recently are considered too, until the TRV reports the
+        last one (see acknowledge_reported_setpoint).
         """
         if self.is_same_setpoint(value, self.last_sent_temperature):
             return True

@@ -1042,6 +1042,7 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
         # is the answer of the underlying to a VTherm command, never a manual change. It is compared on
         # the setpoint grid of the underlying: 19.6 -> 19.5 or 21.5 -> 21.6 are the same setpoint, a
         # knob step (0.5) is another one. A pending candidate of this underlying is obsolete too.
+        under.acknowledge_reported_setpoint(temperature)
         if under.is_vtherm_setpoint(temperature):
             self._cancel_underlying_temperature_candidate(under.entity_id)
             self._underlying_temperature_status[under.entity_id] = "echo_possible"

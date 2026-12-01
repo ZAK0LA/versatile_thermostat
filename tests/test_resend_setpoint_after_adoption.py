@@ -63,6 +63,7 @@ async def test_valve_sends_the_previous_setpoint_after_adoption():
         set_temperature=AsyncMock(),
     )
     under._remember_sent_temperature = MethodType(UnderlyingClimate._remember_sent_temperature, under)
+    under._forget_older_sent_temperatures = MethodType(UnderlyingClimate._forget_older_sent_temperatures, under)
     under.mark_temperature_as_sent = MethodType(UnderlyingClimate.mark_temperature_as_sent, under)
     under.mark_temperature_as_sent(DIAL_TEMP)
     under.last_sent_temperature = under._last_sent_temperature
