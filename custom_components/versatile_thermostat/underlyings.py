@@ -68,6 +68,11 @@ resend_delay_sec = 2
 # A setpoint reported within this delay after an OFF sent by VTherm is not a user gesture.
 off_settle_delay_sec = 15
 
+# Issue #2141 - a report of one of the setpoints sent during this window is a late answer of the
+# underlying to a VTherm command, not a manual change
+RECENT_SENT_TEMPERATURES_WINDOW = timedelta(minutes=2)
+RECENT_SENT_TEMPERATURES_MAX = 5
+
 _LOGGER = get_vtherm_logger(__name__)
 
 def _thermostat_hook(thermostat: Any, name: str):
@@ -713,6 +718,7 @@ class UnderlyingClimate(UnderlyingEntity):
             entity_id=climate_entity_id,
         )
         self._last_sent_temperature: Optional[float] = None
+        self._recent_sent_temperatures: list[tuple[datetime, float]] = []
         self._last_off_sent_datetime: Optional[datetime] = None
         self._cancel_set_fan_mode_later: Optional[Callable[[], None]] = None
         self._cancel_set_temperature_later: Optional[Callable[[], None]] = None
@@ -808,7 +814,7 @@ class UnderlyingClimate(UnderlyingEntity):
         self._cancel_delayed_commands()
         state = self._state_manager.get_state(self._entity_id)
         self._hvac_mode = None if self._is_unavailable(state) else VThermHvacMode(state.state)
-        self._last_sent_temperature = self.underlying_target_temperature
+        self._remember_sent_temperature(self.underlying_target_temperature)
 
     def _cancel_delayed_commands(self):
         """Cancel the delayed set_fan_mode and set_temperature"""
@@ -1066,13 +1072,12 @@ class UnderlyingClimate(UnderlyingEntity):
         if self.is_command_blocked(CLIMATE_DOMAIN, SERVICE_SET_TEMPERATURE):
             return False
 
-        if command_cause == COMMAND_CAUSE_UNDERLYING_TRACKING:
-            if not self._thermostat._can_send_underlying_tracking_command():
-                return False
-            self._thermostat._record_underlying_tracking_command(self.entity_id, target_temp)
+        # Issue #2141 - a setpoint propagated after a knob change is not debited from the tracking
+        # budget: the candidates are debounced and the echoes are recognized on the setpoint grid.
+        # The budget only protects the HVAC mode tracking (#2159).
 
         try:
-            self._last_sent_temperature = target_temp
+            self._remember_sent_temperature(target_temp)
             await self.hass_services_async_call(
                 CLIMATE_DOMAIN,
                 SERVICE_SET_TEMPERATURE,
@@ -1098,7 +1103,7 @@ class UnderlyingClimate(UnderlyingEntity):
         return self._last_sent_temperature
 
     def mark_temperature_as_sent(self, temperature: float):
-        self._last_sent_temperature = temperature
+        self._remember_sent_temperature(temperature)
 
     @property
     def hvac_action(self) -> HVACAction | None:
@@ -1225,6 +1230,62 @@ class UnderlyingClimate(UnderlyingEntity):
     def target_temperature_step(self) -> float:
         """Get the target_temperature_step"""
         return self.get_underlying_attribute(ATTR_TARGET_TEMP_STEP)
+
+    def setpoint_step(self) -> float | None:
+        """Issue #2141 - the setpoint step of this underlying.
+
+        Issue #2175 - use the VTherm step when the underlying publishes none.
+        """
+        step = self.target_temperature_step
+        if step is None:
+            step = getattr(self._thermostat, "target_temperature_step", None)
+        try:
+            step = float(step)
+        except (TypeError, ValueError):
+            return None
+        return step if step > 0 else None
+
+    def is_same_setpoint(self, first: float | None, second: float | None) -> bool:
+        """Issue #2141 - True if both setpoints are the same value for this underlying.
+
+        A TRV rounds the setpoint it receives to its grid, to the nearest step (19.6 -> 19.5) or
+        down (20.3 -> 20.0), or reports it with a small offset (21.5 displayed, 21.6 reported):
+        all are less than one step away from the sent value. One knob step from a setpoint
+        on the grid always moves one full step (21.0 -> 21.5).
+        """
+        if first is None or second is None:
+            return False
+        step = self.setpoint_step()
+        if step is None:
+            return float(first) == float(second)
+        return abs(float(first) - float(second)) < step - 1e-6
+
+    def _remember_sent_temperature(self, temperature: float | None):
+        """Issue #2141 - set the last sent temperature and keep it in the recent setpoints history"""
+        self._last_sent_temperature = temperature
+        if temperature is None:
+            return
+        now = self._thermostat.now
+        self._recent_sent_temperatures = [
+            (sent_at, value) for sent_at, value in self._recent_sent_temperatures if now - sent_at <= RECENT_SENT_TEMPERATURES_WINDOW
+        ][-(RECENT_SENT_TEMPERATURES_MAX - 1) :] + [(now, temperature)]
+
+    @property
+    def recent_sent_temperatures(self) -> list[float]:
+        """Issue #2141 - the setpoints sent to this underlying recently, oldest first"""
+        now = self._thermostat.now
+        return [value for sent_at, value in self._recent_sent_temperatures if now - sent_at <= RECENT_SENT_TEMPERATURES_WINDOW]
+
+    def is_vtherm_setpoint(self, value: float | None) -> bool:
+        """Issue #2141 - True if value is a setpoint VTherm sent, as this underlying can represent it.
+
+        This is what tells the report of a VTherm command from a manual change. The last sent
+        setpoint is always considered. A TRV may answer late, or miss a command and keep the
+        previous one: the setpoints sent recently are considered too.
+        """
+        if self.is_same_setpoint(value, self.last_sent_temperature):
+            return True
+        return any(self.is_same_setpoint(value, sent) for sent in self.recent_sent_temperatures)
 
     @property
     def target_temperature_high(self) -> float | None:
