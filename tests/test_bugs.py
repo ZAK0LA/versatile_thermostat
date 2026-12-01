@@ -32,8 +32,10 @@ from custom_components.versatile_thermostat.thermostat_switch import (
 )
 
 from custom_components.versatile_thermostat.cycle_scheduler import CycleScheduler
+from custom_components.versatile_thermostat.external_manager import ExternalManager
 
 from .commons import *
+from .test_cycle_scheduler import make_underlying
 
 
 logging.getLogger().setLevel(logging.DEBUG)
@@ -426,6 +428,9 @@ async def test_bug_407(
     ):
         now = now + timedelta(seconds=30)
         VersatileThermostatAPI.get_vtherm_api()._set_now(now)
+
+        # The heater is stopped by VTherm (as in the OFF part of a cycle): its last command is OFF too
+        await entity.underlying_entities[0].turn_off()
 
         # change preset to Comfort
         await entity.async_set_preset_mode(VThermPreset.COMFORT)
@@ -832,19 +837,11 @@ async def test_bug_1777(mock_call_later, hass):
 
     fake_thermostat = MagicMock()
     fake_thermostat.incremente_energy = MagicMock()
+    fake_thermostat.external_manager = ExternalManager(fake_thermostat)
     fake_thermostat.minimal_activation_delay = 0
     fake_thermostat.minimal_deactivation_delay = 0
 
-    under = MagicMock()
-    async def turn_on_side_effect():
-        under.is_device_active = True
-
-    async def turn_off_side_effect():
-        under.is_device_active = False
-
-    under.turn_on = AsyncMock(side_effect=turn_on_side_effect)
-    under.turn_off = AsyncMock(side_effect=turn_off_side_effect)
-    under.is_device_active = False
+    under = make_underlying()
     under._should_be_on = False
     under._on_time_sec = 0
     under._off_time_sec = 0
@@ -950,20 +947,11 @@ async def test_bug_1921_keep_active_cycle_when_next_repeat_becomes_zero(mock_cal
 
     fake_thermostat = MagicMock()
     fake_thermostat.incremente_energy = MagicMock()
+    fake_thermostat.external_manager = ExternalManager(fake_thermostat)
     fake_thermostat.minimal_activation_delay = 480
     fake_thermostat.minimal_deactivation_delay = 480
 
-    under = MagicMock()
-
-    async def turn_on_side_effect():
-        under.is_device_active = True
-
-    async def turn_off_side_effect():
-        under.is_device_active = False
-
-    under.turn_on = AsyncMock(side_effect=turn_on_side_effect)
-    under.turn_off = AsyncMock(side_effect=turn_off_side_effect)
-    under.is_device_active = False
+    under = make_underlying()
     under._should_be_on = False
     under._on_time_sec = 0
     under._off_time_sec = 0
@@ -1404,6 +1392,78 @@ async def test_bug_2003(hass: HomeAssistant, supported_features):
     # TARGET_TEMPERATURE_RANGE is NOT supported -> the range keys are absent.
     assert "target_temp_high" not in sent_data
     assert "target_temp_low" not in sent_data
+
+
+@pytest.mark.parametrize(
+    "min_temp, max_temp, step, sent, expected",
+    [
+        (7.0, 30.0, 0.5, 20.8, 21.0),
+        (7.0, 30.0, 0.5, 20.2, 20.0),
+        (20.2, 30.0, 0.5, 20.9, 20.7),
+        (7.0, 30.0, 1.0, 20.6, 21.0),
+        (None, 30.0, 0.5, 20.8, 21.0),
+        (7.0, 30.0, None, 20.8, 20.8),
+        (7.0, 30.0, 0.5, 30.8, 30.0),
+        (7.0, 30.0, 0.5, 6.8, 7.0),
+        (20.2, 30.0, 0.5, 30.1, 29.7),
+        (None, 30.2, 0.5, 30.8, 30.0),
+        (7.0, None, 0.5, 20.8, 21.0),
+        (7.0, 30.0, 0.0, 20.8, 20.8),
+        (7.0, 30.0, -0.5, 20.8, 20.8),
+        (7.0, 30.0, float("nan"), 20.8, 20.8),
+        (7.0, 30.0, float("inf"), 20.8, 20.8),
+    ],
+    ids=[
+        "issue-2260_daikin_half_degree",
+        "issue-2260_half_degree_lower_side",
+        "issue-2260_offset_grid_min_20p2",
+        "issue-2260_integer_step_haier",
+        "issue-2260_no_min_temp",
+        "issue-2260_no_step_regression",
+        "issue-2260_above_max",
+        "issue-2260_below_min",
+        "issue-2260_offset_grid_upper_bound",
+        "issue-2260_only_max_temp",
+        "issue-2260_only_min_temp",
+        "issue-2260_zero_step",
+        "issue-2260_negative_step",
+        "issue-2260_nan_step",
+        "issue-2260_infinite_step",
+    ],
+)
+async def test_bug_2260(hass: HomeAssistant, min_temp, max_temp, step, sent, expected):
+    """Bug #2260 - sent temperatures must respect the device's step and bounds."""
+
+    thermostat = MagicMock()
+    under = UnderlyingClimate(
+        hass=hass,
+        thermostat=thermostat,
+        climate_entity_id="climate.test",
+    )
+
+    under_state = State(
+        "climate.test",
+        HVACMode.HEAT,
+        attributes={
+            "supported_features": ClimateEntityFeature.TARGET_TEMPERATURE,
+            "temperature": 20.0,
+            **({"min_temp": min_temp} if min_temp is not None else {}),
+            **({"max_temp": max_temp} if max_temp is not None else {}),
+            **({"target_temp_step": step} if step is not None else {}),
+        },
+    )
+    under.state_manager.get_state = MagicMock(return_value=under_state)
+    under.hass_services_async_call = AsyncMock()
+
+    with patch.object(type(under), "is_initialized", new_callable=PropertyMock, return_value=True):
+        assert under.clamp_sent_value(sent) == expected
+        assert under.clamp_sent_value(expected) == expected
+        await under.set_temperature(sent, 35.0, 7.0)
+
+    assert under.last_sent_temperature == expected
+    assert under.hass_services_async_call.await_count == 1
+    sent_data = under.hass_services_async_call.await_args.args[2]
+    assert sent_data[ATTR_TEMPERATURE] == expected
 
 
 @pytest.mark.parametrize(

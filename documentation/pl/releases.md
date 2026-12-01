@@ -1,5 +1,14 @@
 # Informacje o wydaniach
 
+## Wydanie 11.0
+> 1. **Auto TPI przepisane** (zobacz [Auto TPI](feature-autotpi.md)):
+>    - Kint jest uczone w oknach narastania temperatury, których długość dobierana jest według szybkości wzrostu, w kierunku docelowej prędkości wyznaczonej przez **czas nagrzewania** grzejnika. Szumiące czujniki lub czujniki o kroku 0,1 °C już nie obniżają Kint.
+>    - Kext jest uczone, gdy pomieszczenie ustabilizuje się blisko nastawy, średnią ważoną. Ciągłe uczenie Kext utrzymuje stałe wygładzanie i jest od razu używane przez regulację.
+>    - Konfiguracja zachowuje tylko czas nagrzewania i ciągłe uczenie Kext. Usunięte zostały: moc grzewcza, bootstrap, typ uczenia, ustawienia zaawansowane, agresywność i czas chłodzenia.
+>    - Usunięto: akcję `auto_tpi_calibrate_capacity` oraz pola `allow_kint_boost_on_stagnation` / `allow_kext_compensation_on_overshoot` usługi `set_auto_tpi_mode`. Zaktualizuj automatyzacje, które ich używają.
+>    - Wcześniej nauczone współczynniki mogą być błędne (Kint często zbyt niski): naprawa prosi o rozpoczęcie nowej sesji uczenia.
+> 2. **Progi TPI**: progi wysoki i niski działają jako histereza wyłącznie na temperaturze i nie zależą już od nachylenia temperatury.
+
 ## Wydanie 9.3 - wersja stabilna
 > 1. **Wykrywanie zablokowanych zaworów**: Znaczne ulepszenie wykrywania awarii ogrzewania. Gdy anomalia zostanie wykryta na termostatach typu `over_climate_valve`, termostat diagnozuje teraz, czy problem jest spowodowany zablokowanym zaworem TRV (zablokowany otwarty lub zamknięty), porównując stan poleceń ze stanem rzeczywistym. Informacja ta - `root_cause` - jest wysyłana w zdarzeniu anomalii, umożliwiając podjęcie odpowiednich działań (powiadomienie, odzyskanie zaworu itp.). Więcej informacji [tutaj](documentation/pl/feature-heating-failure-detection.md),
 > 2. **Automatyczne ponowne zablokowanie po odblokowaniu**: Dodano parametr `auto_relock_sec` do funkcji blokady. Gdy jest skonfigurowany, termostat automatycznie się blokuje ponownie po określonej liczbie sekund po odblokowaniu. Tę funkcję można całkowicie wyłączyć, ustawiając wartość 0. Domyślnie automatyczne ponowne zablokowanie jest ustawione na 30 sekund dla zwiększonego bezpieczeństwa. Więcej informacji [tutaj](documentation/pl/feature-lock.md),
@@ -8,6 +17,7 @@
 > 5. **Zwiększona precyzja kontroli mocy**: Próg aktywacji kotła (`power_activation_threshold`) akceptuje teraz wartości dziesiętne (0,1, 0,5 itp.) dla dokładniejszej kontroli mocy aktywacji. Zapewnia to większą elastyczność w optymalizacji zużycia energii. Więcej informacji [tutaj](documentation/pl/feature-power.md),
 > 6. **Ulepszenia dostępności czujników**: Lepsza obsługa określania dostępności czujnika temperatury przy użyciu metadanych `last_updated` Home Assistant, ulepszone wykrywanie utraty sygnału czujnika,
 > 7. **Haki urządzeń podrzędnych dla wtyczek**: menedżerowie funkcji z wtyczek mogą teraz śledzić polecenia wysyłane do urządzeń podrzędnych (zmiana trybu HVAC, polecenia zaworu, moc żądana i zastosowana przez harmonogram cykli) dzięki opcjonalnym hakom `vtherm_api` 0.9.0. Nie ma nic do skonfigurowania w VTherm. Więcej informacji [tutaj](https://github.com/jmcollin78/versatile_thermostat/issues/2181).
+> 8. **Wtyczki mogą zmieniać niektóre polecenia**: dzięki `vtherm_api` 0.10.0 menedżerowie funkcji z wtyczek mogą zmienić stopień otwarcia zapisywany do zaworu (lub sami zapisać zawór), oraz dostosować offset kalibracji. Nie ma nic do skonfigurowania w VTherm.
 
 ## Wydanie 9.2
 > 1. Nowy sposób zarządzania cyklami ogrzewania/zatrzymania dla VTherm `na przełączniku`. Obecny algorytm ma pewną zwłokę czasową, a pierwsze cykle nie są optymalne. To zaburza TPI i w szczególności algorytm auto-TPI. Nowy `Terminarz cykli` rozwiązuje te niedogodności. Ta zmiana jest dla Ciebie całkowicie przezroczysta.

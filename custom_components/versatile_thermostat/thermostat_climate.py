@@ -4,6 +4,7 @@
 import inspect
 import math
 
+from vtherm_api import CalibrationOffsetRequest
 from vtherm_api.log_collector import get_vtherm_logger
 from typing import Any, Optional
 
@@ -254,12 +255,15 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
             # the last sent value, to avoid resending the same setpoint on each cycle.
             self._regulated_target_temp = self.target_temperature
             for under in self._underlyings:
-                if _command_cause == COMMAND_CAUSE_UNDERLYING_TRACKING and under.underlying_target_temperature == self.target_temperature:
+                if not under.is_initialized:
                     continue
-                if under.last_sent_temperature == self.target_temperature:
+                target_temp = under.clamp_sent_value(self.target_temperature)
+                if _command_cause == COMMAND_CAUSE_UNDERLYING_TRACKING and under.underlying_target_temperature == target_temp:
+                    continue
+                if under.last_sent_temperature == target_temp:
                     continue
                 await under.set_temperature(
-                    self.target_temperature,
+                    target_temp,
                     self._attr_max_temp,
                     self._attr_min_temp,
                     command_cause=_command_cause,
@@ -316,6 +320,8 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
 
         self._last_regulation_change = self.now
         for under in self._underlyings:
+            if not under.is_initialized:
+                continue
             # issue 348 - use device temperature if configured as offset
             offset_temp = 0
             device_temp = 0
@@ -329,7 +335,10 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
             ):
                 offset_temp = device_temp - self.current_temperature
 
-            target_temp = round_to_nearest(new_regulated_temp + offset_temp, regulation_step)
+            target_temp = under.clamp_sent_value(round_to_nearest(new_regulated_temp + offset_temp, regulation_step))
+
+            if not force and target_temp == under.last_sent_temperature:
+                continue
 
             # The dtemp is the difference between the new target temp and the last sent temperature to the underlying.
             # If the dtemp is too low, we consider that there is no need to send a new temperature to the underlying because it
@@ -906,8 +915,10 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
 
             # A report already matching the effective mode can be an echo of
             # VTherm's own command, not a new requested mode (e.g. forced OFF).
+            # A mode this VTherm does not offer is not a requested mode either.
             if (
                 can_follow_hvac_mode
+                and reported_mode in self.vtherm_hvac_modes
                 and reported_mode != self.vtherm_hvac_mode
                 and reported_mode != self.requested_state.hvac_mode
                 and self._can_send_underlying_tracking_command()
@@ -1393,6 +1404,23 @@ class ThermostatOverClimate(BaseThermostat[UnderlyingClimate]):
                 if local_temp is not None and room_temp is not None and current_offset is not None:
                     val = round_to_nearest(room_temp - (local_temp - current_offset), step_sync_entity)
                     offset = min(max_sync_entity, max(min_sync_entity, val))
+
+                    # A plugin may adjust the offset (e.g. a device which reads it with the opposite sign)
+                    if self._external_managers:
+                        offset = self._external_managers.adjust_calibration_offset(
+                            CalibrationOffsetRequest(
+                                climate_entity_id=under.entity_id,
+                                calibration_entity_id=sync_entity_id,
+                                offset=offset,
+                                requested_offset=offset,
+                                current_offset=current_offset,
+                                local_temperature=local_temp,
+                                room_temperature=room_temp,
+                                min_offset=min_sync_entity,
+                                max_offset=max_sync_entity,
+                                step=step_sync_entity,
+                            )
+                        )
 
                     _LOGGER.debug(
                         "%s - Synchronize device temperature for entity %s: local_temp=%.2f, room_temp=%.2f, current_offset=%.2f -> new offset=%.2f",
